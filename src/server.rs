@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 use axum::Router;
 use std::net::{IpAddr, SocketAddr};
 
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Form, Query, State};
 use axum::http::HeaderMap;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::map_response;
@@ -29,7 +29,7 @@ use crate::parser::{LogFormat, LogLine, parse_line};
 use crate::presence::{ChannelPresence, LogClock, json_body};
 use crate::search::search_channel;
 use crate::templates;
-use ask::{serve_ask_output, serve_ask_page, serve_ask_stream};
+use ask::{serve_ask_output, serve_ask_page, serve_ask_session_stream, start_ask_session};
 use embed::{serve_embed, serve_full_message};
 use live::serve_sse;
 
@@ -94,7 +94,8 @@ pub fn router() -> Router<Arc<AppState>> {
             get(|| async { png(TOUCH_ICON) }),
         )
         .route("/ask/output/{filename}", get(serve_ask_output))
-        .fallback(get(wildcard))
+        .route("/ask/session/{id}/stream", get(serve_ask_session_stream))
+        .fallback(get(wildcard).post(wildcard_post))
         .layer(map_response(security_headers))
 }
 
@@ -184,14 +185,7 @@ async fn wildcard(
     let addr = state
         .limits
         .client_addr(peer, &headers);
-    // Split before decoding so an encoded %2F stays inside its segment.
-    let decoded: Result<Vec<_>, _> = uri
-        .path()
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| percent_decode_str(s).decode_utf8())
-        .collect();
-    let Ok(decoded) = decoded else {
+    let Some(decoded) = decode_path(&uri) else {
         return (StatusCode::BAD_REQUEST, "path is not valid UTF-8").into_response();
     };
     let segments: Vec<&str> = decoded
@@ -206,22 +200,6 @@ async fn wildcard(
     let last = *segments
         .last()
         .unwrap();
-
-    // Check for "ask/stream" (two trailing segments)
-    if segments.len() >= 3
-        && segments[segments.len() - 2] == "ask"
-        && segments[segments.len() - 1] == "stream"
-    {
-        let channel_segments = &segments[..segments.len() - 2];
-        if let Some(channel) = find_channel(&state.channels, channel_segments).cloned() {
-            let query = search
-                .q
-                .unwrap_or_default();
-            return serve_ask_stream(state, channel, &query, addr, &headers)
-                .await
-                .into_response();
-        }
-    }
 
     // Try to find channel with all segments vs. all-but-last
     if last == "today"
@@ -296,6 +274,51 @@ async fn wildcard(
         return Redirect::temporary(&format!("{bp}/{encoded}/today")).into_response();
     }
 
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+/// The path's segments, percent-decoded; `None` when one is not UTF-8.
+fn decode_path(uri: &Uri) -> Option<Vec<std::borrow::Cow<'_, str>>> {
+    // Split before decoding so an encoded %2F stays inside its segment.
+    uri.path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            percent_decode_str(s)
+                .decode_utf8()
+                .ok()
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct AskForm {
+    q: String,
+}
+
+/// POST to `<channel>/ask` starts an ask session; nothing else takes a POST.
+async fn wildcard_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+    Form(form): Form<AskForm>,
+) -> Response {
+    let addr = state
+        .limits
+        .client_addr(peer, &headers);
+    let Some(decoded) = decode_path(&uri) else {
+        return (StatusCode::BAD_REQUEST, "path is not valid UTF-8").into_response();
+    };
+    let segments: Vec<&str> = decoded
+        .iter()
+        .map(|s| s.as_ref())
+        .collect();
+    if let [channel_segments @ .., "ask"] = segments.as_slice() {
+        if let Some(channel) = find_channel(&state.channels, channel_segments).cloned() {
+            return start_ask_session(state, channel, form.q, addr, &headers);
+        }
+    }
     (StatusCode::NOT_FOUND, "not found").into_response()
 }
 

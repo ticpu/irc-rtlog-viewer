@@ -53,6 +53,7 @@ pub fn app_state(channels: ChannelNode, yaml: &str) -> AppState {
         channels,
         sse_senders: RwLock::new(HashMap::new()),
         ai_semaphore: None,
+        ask_sessions: Arc::default(),
         reqwest_client: None,
         presence: None,
         znc: None,
@@ -145,12 +146,19 @@ pub async fn get(
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
+    send(
+        app,
+        req.body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+/// Runs `req` through `app` and reads the whole response.
+pub async fn send(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
     let resp = app
         .clone()
-        .oneshot(
-            req.body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(req)
         .await
         .unwrap();
     let status = resp.status();

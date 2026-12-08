@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 authors = ["Jérôme Poulin <jeromepoulin@gmail.com>"]
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "matched-path", "original-uri", "query"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "matched-path", "original-uri", "query", "form"] }
 clap = { version = "4", features = ["derive"] }
 maud = { version = "0.27", features = ["axum"] }
 notify = "8"
@@ -47,6 +47,7 @@ panic = "abort"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["test-util"] }
 
 # Tests and iteration: optimised enough to run fast, no LTO so rebuilds stay
 # incremental. `make release` keeps the size-optimised release profile.

@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 use tokio::sync::{RwLock, Semaphore};
 
 mod ai;
+mod ask_session;
 mod embed;
 mod limits;
 mod live;
@@ -319,6 +320,8 @@ pub struct AppState {
     pub sse_senders: RwLock<HashMap<String, broadcast::Sender<tail::LiveLine>>>,
     /// Bounds concurrent ask sessions; `None` when AI is disabled.
     pub ai_semaphore: Option<Arc<Semaphore>>,
+    /// Ask sessions that can still be subscribed to.
+    pub ask_sessions: Arc<ask_session::AskSessions>,
     /// HTTP client for the Anthropic API; `None` when AI is disabled.
     pub reqwest_client: Option<reqwest::Client>,
     /// Per-client budgets for ask and search.
@@ -634,6 +637,7 @@ async fn run() {
         channels: root,
         sse_senders: RwLock::new(HashMap::new()),
         ai_semaphore,
+        ask_sessions: Arc::default(),
         reqwest_client,
         limits,
         presence,

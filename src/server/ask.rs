@@ -86,33 +86,26 @@ pub(super) fn serve_ask_page(
     resp
 }
 
-pub(super) async fn serve_ask_stream(
+/// Starts an ask session and answers 201 with the URL of its event stream in
+/// Location; refusals are plain-text statuses the page shows as they are.
+pub(super) fn start_ask_session(
     state: Arc<AppState>,
     channel: crate::Channel,
-    query: &str,
+    query: String,
     addr: IpAddr,
     headers: &HeaderMap,
 ) -> Response {
-    if state
+    let Some(ai_config) = &state
         .config
         .ai
-        .is_none()
-    {
+    else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
-    }
-
-    let query = query.to_string();
+    };
     if query.is_empty() {
         return (StatusCode::BAD_REQUEST, "query is required").into_response();
     }
-
     // chars, not bytes, so the limit matches what the input's maxlength counts
-    let max_query_len = state
-        .config
-        .ai
-        .as_ref()
-        .unwrap()
-        .max_query_len;
+    let max_query_len = ai_config.max_query_len;
     if query
         .chars()
         .count()
@@ -124,88 +117,98 @@ pub(super) async fn serve_ask_stream(
         )
             .into_response();
     }
-
-    // EventSource cannot read a status code, so refusals from here on reach the
-    // page as an ask_error event.
     let Some(client_id) = limits::client_id(headers) else {
-        return sse_error("missing ask_id cookie, reload the page".into());
+        return (
+            StatusCode::BAD_REQUEST,
+            "missing ask_id cookie, reload the page",
+        )
+            .into_response();
     };
     let semaphore = state
         .ai_semaphore
         .as_ref()
         .unwrap();
-    let permit = match semaphore
+    let Ok(permit) = semaphore
         .clone()
         .try_acquire_owned()
-    {
-        Ok(p) => p,
-        Err(_) => {
-            return sse_error("AI search is busy, try again later".into());
-        }
+    else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AI search is busy, try again later",
+        )
+            .into_response();
     };
     if let Err(refusal) = state
         .limits
         .charge_ask(&client_id, addr)
     {
-        return sse_error(refusal.to_string());
+        return (StatusCode::TOO_MANY_REQUESTS, refusal.to_string()).into_response();
     }
+    let id = match limits::new_client_id() {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("ask: cannot generate a session id: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "cannot generate a session id",
+            )
+                .into_response();
+        }
+    };
+    let location = format!(
+        "{}/ask/session/{id}/stream",
+        state
+            .config
+            .base_path
+    );
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    state
+        .ask_sessions
+        .start(id, rx);
     let client = crate::ai::AskClient {
         id: client_id,
         addr,
     };
-
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<crate::ai::SseEvent>();
-
     tokio::spawn(async move {
         crate::ai::run_ai_session(query, channel, state, client, tx).await;
         drop(permit);
     });
+    (StatusCode::CREATED, [(header::LOCATION, location)]).into_response()
+}
 
-    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map(|event| {
-        let (event_type, data) = match event {
-            crate::ai::SseEvent::ToolCall {
-                name,
-                input_summary,
-            } => (
-                "tool_call",
-                serde_json::json!({"name": name, "input": input_summary}).to_string(),
-            ),
-            crate::ai::SseEvent::ToolResult {
-                name,
-                output_preview,
-            } => (
-                "tool_result",
-                serde_json::json!({"name": name, "output": output_preview}).to_string(),
-            ),
-            crate::ai::SseEvent::Display(text) => {
-                ("display", serde_json::json!({"text": text}).to_string())
-            }
-            crate::ai::SseEvent::Done { url, output } => (
-                "done",
-                serde_json::json!({"url": url, "output": output}).to_string(),
-            ),
-            crate::ai::SseEvent::Error(msg) => {
-                ("ask_error", serde_json::json!({"error": msg}).to_string())
-            }
-        };
+/// Follows ask session `id` from the event after Last-Event-ID.
+pub(super) async fn serve_ask_session_stream(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let after = headers
+        .get("last-event-id")
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+        })
+        .and_then(|v| {
+            v.parse()
+                .ok()
+        });
+    let Some(rx) = state
+        .ask_sessions
+        .subscribe(&id, after)
+    else {
+        return (StatusCode::NOT_FOUND, "no such ask session").into_response();
+    };
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx).map(|(n, event)| {
         Ok::<_, std::convert::Infallible>(
             Event::default()
-                .event(event_type)
-                .data(data),
+                .id(n.to_string())
+                .event(event.kind)
+                .data(event.data),
         )
     });
-
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
-}
-
-/// A one-event stream carrying `msg` as an ask_error.
-fn sse_error(msg: String) -> Response {
-    let event = Event::default()
-        .event("ask_error")
-        .data(serde_json::json!({"error": msg}).to_string());
-    Sse::new(tokio_stream::once(Ok::<_, std::convert::Infallible>(event))).into_response()
 }
 
 pub(super) async fn serve_ask_output(
@@ -293,7 +296,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::test_support::{PEER, app, app_state, channel_with_logs, get, tempdir};
+    use crate::test_support::{PEER, app, app_state, channel_with_logs, get, send, tempdir};
 
     type Requests = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
 
@@ -365,7 +368,37 @@ mod tests {
         app(Arc::new(state), PEER)
     }
 
-    const ASK: &str = "/%23c/ask/stream?q=x";
+    /// POSTs the question `x`; a started session answers 201 with its stream.
+    async fn start(app: &Router, cookie: Option<&str>) -> (StatusCode, HeaderMap, String) {
+        let mut req = axum::http::Request::post("/%23c/ask")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(cookie) = cookie {
+            req = req.header(header::COOKIE, cookie);
+        }
+        send(
+            app,
+            req.body(axum::body::Body::from("q=x"))
+                .unwrap(),
+        )
+        .await
+    }
+
+    /// Starts a session and follows its stream to the end, or returns the refusal.
+    async fn ask(app: &Router, cookie: Option<&str>) -> String {
+        let (status, headers, body) = start(app, cookie).await;
+        if status != StatusCode::CREATED {
+            return body;
+        }
+        get(app, location(&headers), &[])
+            .await
+            .2
+    }
+
+    fn location(headers: &HeaderMap) -> &str {
+        headers[header::LOCATION]
+            .to_str()
+            .unwrap()
+    }
 
     fn cookie(suffix: &str) -> String {
         format!(
@@ -390,15 +423,15 @@ mod tests {
                 .len()
         };
 
-        let (_, _, body) = get(&app, ASK, &[("cookie", &cookie("00aa"))]).await;
+        let body = ask(&app, Some(&cookie("00aa"))).await;
         assert!(body.contains("used up for this browser"), "{body}");
         assert_eq!(hits(), 3);
 
-        let (_, _, body) = get(&app, ASK, &[("cookie", &cookie("00bb"))]).await;
+        let body = ask(&app, Some(&cookie("00bb"))).await;
         assert!(body.contains("used up for your address"), "{body}");
         assert_eq!(hits(), 5);
 
-        let (_, _, body) = get(&app, ASK, &[]).await;
+        let body = ask(&app, None).await;
         assert!(body.contains("missing ask_id cookie"), "{body}");
         assert_eq!(hits(), 5);
     }
@@ -408,7 +441,7 @@ mod tests {
         let (url, requests) = fake_api(display_reply()).await;
         let out = tempdir();
         let app = ask_app(url, out.path(), ", max_tool_calls: 4");
-        get(&app, ASK, &[("cookie", &cookie("00cc"))]).await;
+        ask(&app, Some(&cookie("00cc"))).await;
 
         let requests = requests
             .lock()
@@ -438,7 +471,7 @@ mod tests {
         let (url, requests) = fake_api(display_reply()).await;
         let out = tempdir();
         let app = ask_app(url, out.path(), ", max_tool_calls: 1");
-        get(&app, ASK, &[("cookie", &cookie("00ee"))]).await;
+        ask(&app, Some(&cookie("00ee"))).await;
         let requests = requests
             .lock()
             .unwrap();
@@ -463,7 +496,7 @@ mod tests {
         let (url, requests) = fake_api(reply).await;
         let out = tempdir();
         let app = ask_app(url, out.path(), "");
-        let (_, _, body) = get(&app, ASK, &[("cookie", &cookie("00ff"))]).await;
+        let body = ask(&app, Some(&cookie("00ff"))).await;
         assert!(
             body.contains("the conversation passed 90000 tokens"),
             "{body}"
@@ -486,7 +519,7 @@ mod tests {
         .await;
         let out = tempdir();
         let app = ask_app(url, out.path(), ", max_tool_calls: 3");
-        let (_, _, body) = get(&app, ASK, &[("cookie", &cookie("0a11"))]).await;
+        let body = ask(&app, Some(&cookie("0a11"))).await;
         assert!(
             body.contains("stopped after 3 API requests; saving"),
             "{body}"
@@ -516,7 +549,7 @@ mod tests {
         .await;
         let out = tempdir();
         let app = ask_app(url, out.path(), "");
-        let (_, _, body) = get(&app, ASK, &[("cookie", &cookie("00dd"))]).await;
+        let body = ask(&app, Some(&cookie("00dd"))).await;
         assert!(body.contains("declined this question (cyber)"), "{body}");
     }
 
@@ -546,6 +579,53 @@ mod tests {
             headers
                 .get(header::SET_COOKIE)
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_stream_get_follows_the_session_without_starting_another() {
+        let (url, requests) = fake_api(display_reply()).await;
+        let out = tempdir();
+        let app = ask_app(url, out.path(), ", max_tool_calls: 4");
+        let (status, headers, body) = start(&app, Some(&cookie("0b01"))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let stream = location(&headers).to_owned();
+
+        let (_, _, first) = get(&app, &stream, &[]).await;
+        assert!(first.contains("event: ask_error"), "{first}");
+        let (status, _, replay) = get(&app, &stream, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(replay, first);
+        let (_, _, resumed) = get(&app, &stream, &[("last-event-id", "1")]).await;
+        assert!(!resumed.contains("id: 1\n"), "{resumed}");
+        assert!(resumed.contains("id: 2\n"), "{resumed}");
+
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn a_get_never_starts_a_session() {
+        let (url, requests) = fake_api(display_reply()).await;
+        let out = tempdir();
+        let app = ask_app(url, out.path(), "");
+        let c = cookie("0b02");
+        let (status, _, _) = get(&app, "/%23c/ask/stream?q=x", &[("cookie", &c)]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let unknown = "/ask/session/00000000000000000000000000000000/stream";
+        let (status, _, _) = get(&app, unknown, &[("cookie", &c)]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        tokio::task::yield_now().await;
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .is_empty()
         );
     }
 }

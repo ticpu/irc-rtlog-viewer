@@ -550,7 +550,7 @@ pub fn ask_page(
                     strong { (&channel.name) }
                     " by default, and can search other channels if you name them in your question."
                 }
-                form id="ask-form" data-stream=(format!("{base_path}/{encoded}/ask/stream")) {
+                form id="ask-form" method="post" action=(format!("{base_path}/{encoded}/ask")) {
                     input type="text" name="q"
                         placeholder="e.g. what was decided about the router config?"
                         maxlength=(max_query_len) autocomplete="off";

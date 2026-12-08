@@ -490,16 +490,16 @@
             input.disabled = busy;
             btn.textContent = busy ? 'working…' : 'ask AI';
         };
-        form.addEventListener('submit', function(e) {
-            e.preventDefault();
-            var q = input.value.trim();
-            if (!q) return;
-            setBusy(true);
-            askLog.replaceChildren();
-            links.hidden = true;
-            links.replaceChildren();
-            result.hidden = true;
-            var src = new EventSource(form.dataset.stream + '?q=' + encodeURIComponent(q));
+        var showError = function(msg) {
+            var div = document.createElement('div');
+            div.className = 'ask-error';
+            div.textContent = msg;
+            askLog.prepend(div);
+        };
+        // The POST starts the session; the stream only follows it, so the
+        // browser may reconnect it, resuming after the last event id.
+        var follow = function(url) {
+            var src = new EventSource(url);
             src.addEventListener('display', function(e) {
                 var d = JSON.parse(e.data);
                 var div = document.createElement('div');
@@ -548,18 +548,40 @@
                 setBusy(false);
             });
             src.addEventListener('ask_error', function(e) {
-                var d = JSON.parse(e.data);
-                var div = document.createElement('div');
-                div.className = 'ask-error';
-                div.textContent = d.error;
-                askLog.prepend(div);
+                showError(JSON.parse(e.data).error);
                 src.close();
                 setBusy(false);
             });
             src.onerror = function() {
-                src.close();
+                if (src.readyState !== EventSource.CLOSED) return;
+                showError('lost the connection to the session');
                 setBusy(false);
             };
+        };
+        form.addEventListener('submit', function(e) {
+            e.preventDefault();
+            var q = input.value.trim();
+            if (!q) return;
+            setBusy(true);
+            askLog.replaceChildren();
+            links.hidden = true;
+            links.replaceChildren();
+            result.hidden = true;
+            fetch(form.action, {method: 'POST', body: new URLSearchParams({q: q})})
+                .then(function(resp) {
+                    if (resp.status === 201) {
+                        follow(resp.headers.get('Location'));
+                        return;
+                    }
+                    return resp.text().then(function(text) {
+                        showError(text || 'HTTP ' + resp.status);
+                        setBusy(false);
+                    });
+                })
+                .catch(function(err) {
+                    showError('request failed: ' + err.message);
+                    setBusy(false);
+                });
         });
     }
 })();
