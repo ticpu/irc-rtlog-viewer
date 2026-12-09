@@ -99,7 +99,7 @@ pub fn definitions() -> Vec<Value> {
         }),
         json!({
             "name": "read",
-            "description": "Read one day of a channel's log in order, messages only, with line numbers for copy. Long days come in pages: the result ends with the from_line to continue from, or with the end of the day.",
+            "description": "Read one day of a channel's log in order, messages only, with line numbers. Long days come in pages: the result ends with the from_line to continue from, or with the end of the day.",
             "input_schema": {
                 "type": "object",
                 "properties": {
@@ -124,6 +124,37 @@ pub fn definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+/// One line per channel with logs: its path, first and last day, file count.
+pub fn channel_list(channels: &crate::ChannelNode) -> String {
+    let mut out = String::new();
+    collect_channels(channels, &mut out);
+    out
+}
+
+fn collect_channels(node: &crate::ChannelNode, out: &mut String) {
+    if let Some(channel) = &node.channel {
+        let path = channel
+            .path_segments
+            .join("/");
+        let dates = channel_dates(channel);
+        if let (Some(first), Some(last)) = (dates.first(), dates.last()) {
+            out.push_str(&format!(
+                "- {} ({} to {}, {} files)\n",
+                path,
+                first,
+                last,
+                dates.len()
+            ));
+        }
+    }
+    for child in node
+        .children
+        .values()
+    {
+        collect_channels(child, out);
+    }
 }
 
 /// Why a tool call was refused; an answer such as "no matches" is not an error.

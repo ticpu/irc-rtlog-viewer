@@ -18,6 +18,7 @@ use serde::Deserialize;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::AppState;
+mod api;
 mod ask;
 mod embed;
 mod live;
@@ -96,6 +97,7 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/ask/output/{filename}", get(serve_ask_output))
         .route("/ask/session/{id}/stream", get(serve_ask_session_stream))
+        .merge(api::routes())
         .fallback(get(wildcard).post(wildcard_post))
         .layer(map_response(security_headers))
 }

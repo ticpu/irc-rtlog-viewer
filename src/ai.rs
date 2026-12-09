@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 
 use crate::AppState;
 use crate::Channel;
-use crate::logfiles::{channel_dates, today_date};
+use crate::logfiles::today_date;
 use crate::tools::{
     self, day_lines, execute_activity, execute_read, execute_search, validate_channel,
 };
@@ -84,32 +84,8 @@ fn build_system_prompt(state: &AppState) -> String {
         .unwrap_or(DEFAULT_SYSTEM_PROMPT);
     let mut prompt = String::from(base);
     prompt.push_str("\nAvailable channels:\n");
-    collect_channels(&state.channels, &mut prompt);
+    prompt.push_str(&tools::channel_list(&state.channels));
     prompt
-}
-
-fn collect_channels(node: &crate::ChannelNode, out: &mut String) {
-    if let Some(channel) = &node.channel {
-        let path = channel
-            .path_segments
-            .join("/");
-        let dates = channel_dates(channel);
-        if let (Some(first), Some(last)) = (dates.first(), dates.last()) {
-            out.push_str(&format!(
-                "- {} ({} to {}, {} files)\n",
-                path,
-                first,
-                last,
-                dates.len()
-            ));
-        }
-    }
-    for child in node
-        .children
-        .values()
-    {
-        collect_channels(child, out);
-    }
 }
 
 fn build_tool_definitions() -> Vec<Value> {
