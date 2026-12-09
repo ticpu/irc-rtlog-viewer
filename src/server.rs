@@ -15,6 +15,7 @@ use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::AppState;
 mod ask;
@@ -329,6 +330,59 @@ async fn search_with_limits(
     query: String,
     addr: IpAddr,
 ) -> Response {
+    let slot = match check_query_len(&state, &query).and_then(|()| take_search_budget(&state, addr))
+    {
+        Ok(slot) => slot,
+        Err(refused) => return refused.into_response(),
+    };
+    off_runtime(move || {
+        let response = serve_search(&state, &channel, &query);
+        drop(slot);
+        response
+    })
+    .await
+}
+
+/// Why a search was not run.
+#[derive(Debug)]
+pub(super) enum SearchRefusal {
+    /// The query is longer than this many characters.
+    TooLong(usize),
+    Busy,
+    /// The address is out of search tokens until this wait has passed.
+    RateLimited(std::time::Duration),
+}
+
+impl IntoResponse for SearchRefusal {
+    fn into_response(self) -> Response {
+        match self {
+            SearchRefusal::TooLong(max_len) => (
+                StatusCode::BAD_REQUEST,
+                format!("query too long, limit is {max_len} characters"),
+            )
+                .into_response(),
+            SearchRefusal::Busy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "5")],
+                "search is busy, try again in a few seconds",
+            )
+                .into_response(),
+            SearchRefusal::RateLimited(wait) => {
+                let secs = wait
+                    .as_secs()
+                    .max(1);
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, secs.to_string())],
+                    format!("too many searches, try again in {secs} s"),
+                )
+                    .into_response()
+            }
+        }
+    }
+}
+
+pub(super) fn check_query_len(state: &AppState, query: &str) -> Result<(), SearchRefusal> {
     let max_len = state
         .config
         .search
@@ -338,46 +392,33 @@ async fn search_with_limits(
         .count()
         > max_len
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("query too long, limit is {max_len} characters"),
-        )
-            .into_response();
+        return Err(SearchRefusal::TooLong(max_len));
     }
-    // The slot is taken before the rate token so a busy refusal costs nothing.
-    let Ok(slot) = Arc::clone(
+    Ok(())
+}
+
+pub(super) fn take_search_slot(state: &AppState) -> Result<OwnedSemaphorePermit, SearchRefusal> {
+    Arc::clone(
         &state
             .limits
             .search_slots,
     )
-    .try_acquire_owned() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::RETRY_AFTER, "5")],
-            "search is busy, try again in a few seconds",
-        )
-            .into_response();
-    };
-    if let Err(wait) = state
+    .try_acquire_owned()
+    .map_err(|_| SearchRefusal::Busy)
+}
+
+/// A search slot and one of `addr`'s search tokens. The slot is taken first so
+/// a busy refusal costs no token.
+pub(super) fn take_search_budget(
+    state: &AppState,
+    addr: IpAddr,
+) -> Result<OwnedSemaphorePermit, SearchRefusal> {
+    let slot = take_search_slot(state)?;
+    state
         .limits
         .charge_search(addr)
-    {
-        let secs = wait
-            .as_secs()
-            .max(1);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, secs.to_string())],
-            format!("too many searches, try again in {secs} s"),
-        )
-            .into_response();
-    }
-    off_runtime(move || {
-        let response = serve_search(&state, &channel, &query);
-        drop(slot);
-        response
-    })
-    .await
+        .map_err(SearchRefusal::RateLimited)?;
+    Ok(slot)
 }
 
 /// Runs file-reading work on the blocking pool: the runtime has one thread, which
