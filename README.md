@@ -256,6 +256,15 @@ server {
 
 The `base_path` value is normalized on startup: `irc`, `/irc`, and `/irc/` all resolve to `/irc`.
 
+Well-known URIs live at the origin root, so with a subpath the API catalog needs its own location to be found there:
+
+```nginx
+    location = /.well-known/api-catalog {
+        proxy_pass http://127.0.0.1:8080/irc/.well-known/api-catalog;
+        proxy_set_header Host $host;
+    }
+```
+
 ### Live viewers
 
 Each `<channel>/latest` stream logs a line to stderr when it opens and another when it closes, sharing an id unique across restarts:
@@ -275,6 +284,28 @@ sse: close id=1794970202-9f3c01ab-17 client=2001:db8::7 secs=342 msgs=12 channel
 - **Compressed logs**: transparent reading of `.log.zst` files
 - **Multiple log dirs**: merge channels from different sources (e.g. archive + live ZNC)
 - **Dark theme**: terminal-style dark UI
+
+## HTTP API
+
+The search tools the AI search uses are public for any agent or script, as plain GETs answering in plain text, under `base_path`:
+
+| Path | Returns |
+|------|---------|
+| `/api/channels` | Every channel with logs, its first and last day |
+| `/api/search` | Regex search over a channel's days |
+| `/api/activity` | Message count per day |
+| `/api/read` | One day in order, paged |
+| `/api/openapi.json` | OpenAPI 3.1 description of the above |
+| `/llms.txt` | The same for an LLM reader, in Markdown |
+| `/.well-known/api-catalog` | RFC 9727 catalog linking openapi.json and llms.txt |
+
+Query parameters are the tool's input schema; URL-encode the channel path:
+
+```sh
+curl 'https://logs.example.org/api/search?channel=OFTC%2F%23example&pattern=release&C=2'
+```
+
+A missing, unknown or mistyped parameter or an invalid regex is a 400 and an unknown channel a 404, with the reason as the body. search and activity draw on the search page's limits (`search.max_concurrent`, `search.per_ip_per_minute`), read on its concurrency only. HTML pages point at the catalog with a `Link` header and a `<link>`, and name `/llms.txt` in the sidebar.
 
 ## OpenWrt
 
