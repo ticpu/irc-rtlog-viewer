@@ -126,10 +126,37 @@ pub fn definitions() -> Vec<Value> {
     ]
 }
 
+/// Why a tool call was refused; an answer such as "no matches" is not an error.
+#[derive(Debug, thiserror::Error)]
+pub enum ToolError {
+    #[error("{0} is required")]
+    Missing(&'static str),
+    #[error("invalid regex")]
+    BadRegex(#[from] regex::Error),
+    #[error("unknown channel: {0}")]
+    UnknownChannel(String),
+    #[error("not a channel: {0}")]
+    NotAChannel(String),
+}
+
+impl ToolError {
+    /// The message with its causes, such as the regex parser's position and
+    /// reason under "invalid regex".
+    pub fn report(&self) -> String {
+        let mut out = self.to_string();
+        let mut source = std::error::Error::source(self);
+        while let Some(cause) = source {
+            out.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        out
+    }
+}
+
 pub fn validate_channel<'a>(
     channel_path: &str,
     channels: &'a crate::ChannelNode,
-) -> Result<&'a Channel, String> {
+) -> Result<&'a Channel, ToolError> {
     let segments: Vec<&str> = channel_path
         .split('/')
         .collect();
@@ -140,36 +167,35 @@ pub fn validate_channel<'a>(
             .get(*seg)
         {
             Some(child) => node = child,
-            None => return Err(format!("unknown channel: {channel_path}")),
+            None => return Err(ToolError::UnknownChannel(channel_path.to_owned())),
         }
     }
     match &node.channel {
         Some(ch) => Ok(ch),
-        None => Err(format!("not a channel: {channel_path}")),
+        None => Err(ToolError::NotAChannel(channel_path.to_owned())),
     }
 }
 
-pub fn execute_search(input: &Value, state: &AppState) -> String {
-    let pattern = match input["pattern"].as_str() {
-        Some(p) if !p.is_empty() => p,
-        _ => return "error: pattern is required".into(),
-    };
-    let channel_path = match input["channel"].as_str() {
-        Some(c) => c,
-        None => return "error: channel is required".into(),
-    };
-    let channel = match validate_channel(channel_path, &state.channels) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
+/// The input's channel parameter and the channel it names.
+fn channel_input<'a>(
+    input: &'a Value,
+    state: &'a AppState,
+) -> Result<(&'a str, &'a Channel), ToolError> {
+    let path = input["channel"]
+        .as_str()
+        .ok_or(ToolError::Missing("channel"))?;
+    Ok((path, validate_channel(path, &state.channels)?))
+}
 
-    let re = match regex::RegexBuilder::new(pattern)
+pub fn execute_search(input: &Value, state: &AppState) -> Result<String, ToolError> {
+    let pattern = input["pattern"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .ok_or(ToolError::Missing("pattern"))?;
+    let (channel_path, channel) = channel_input(input, state)?;
+    let re = regex::RegexBuilder::new(pattern)
         .case_insensitive(true)
-        .build()
-    {
-        Ok(r) => r,
-        Err(e) => return format!("invalid regex: {e}"),
-    };
+        .build()?;
 
     let count_only = input["n"]
         .as_bool()
@@ -277,7 +303,7 @@ pub fn execute_search(input: &Value, state: &AppState) -> String {
         }
     }
 
-    if total_matches == 0 {
+    Ok(if total_matches == 0 {
         format!(
             "no messages matching \"{pattern}\" in {channel_path} ({days_with_logs} days with \
              logs searched)"
@@ -286,7 +312,7 @@ pub fn execute_search(input: &Value, state: &AppState) -> String {
         format!("{out}total: {total_matches} matches across {days_with_logs} days with logs")
     } else {
         out
-    }
+    })
 }
 
 /// Days with logs, newest first unless `order` is "oldest", within the
@@ -333,17 +359,11 @@ fn is_shown(line: &str, format: LogFormat, include_events: bool) -> bool {
         && (include_events || !parse_line(line, format).is_some_and(|parsed| parsed.is_event()))
 }
 
-pub fn execute_read(input: &Value, state: &AppState) -> String {
-    let Some(channel_path) = input["channel"].as_str() else {
-        return "error: channel is required".into();
-    };
-    let channel = match validate_channel(channel_path, &state.channels) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
-    let Some(date) = input["date"].as_str() else {
-        return "error: date (YYYY-MM-DD) is required".into();
-    };
+pub fn execute_read(input: &Value, state: &AppState) -> Result<String, ToolError> {
+    let (channel_path, channel) = channel_input(input, state)?;
+    let date = input["date"]
+        .as_str()
+        .ok_or(ToolError::Missing("date (YYYY-MM-DD)"))?;
     let from_line = input["from_line"]
         .as_u64()
         .unwrap_or(1)
@@ -352,7 +372,7 @@ pub fn execute_read(input: &Value, state: &AppState) -> String {
         .as_bool()
         .unwrap_or(false);
     let Some((lines, format)) = day_lines(channel, date) else {
-        return format!("no log for {date} in {channel_path}");
+        return Ok(format!("no log for {date} in {channel_path}"));
     };
 
     let mut out = format!("--- {channel_path} {date} ---\n");
@@ -368,30 +388,24 @@ pub fn execute_read(input: &Value, state: &AppState) -> String {
         let quoted = format!("{:>5}: {}\n", i + 1, quote_line(line));
         if out.len() + quoted.len() > MAX_SEARCH_OUTPUT {
             out.push_str(&format!("[more: read again with from_line={}]\n", i + 1));
-            return out;
+            return Ok(out);
         }
         out.push_str(&quoted);
         shown += 1;
     }
     if shown == 0 {
-        return format!(
+        return Ok(format!(
             "no messages in {channel_path} on {date} from line {from_line}; the log has {} \
              lines, none of them messages",
             lines.len()
-        );
+        ));
     }
     out.push_str(&format!("[end of {date}, {} lines]\n", lines.len()));
-    out
+    Ok(out)
 }
 
-pub fn execute_activity(input: &Value, state: &AppState) -> String {
-    let Some(channel_path) = input["channel"].as_str() else {
-        return "error: channel is required".into();
-    };
-    let channel = match validate_channel(channel_path, &state.channels) {
-        Ok(c) => c,
-        Err(e) => return e,
-    };
+pub fn execute_activity(input: &Value, state: &AppState) -> Result<String, ToolError> {
+    let (_, channel) = channel_input(input, state)?;
     let mut out = String::new();
     let mut days_with_logs = 0;
     let mut days_with_messages = 0;
@@ -418,7 +432,9 @@ pub fn execute_activity(input: &Value, state: &AppState) -> String {
         }
         out.push_str(&row);
     }
-    format!("{out}{days_with_logs} days with logs, {days_with_messages} of them with messages")
+    Ok(format!(
+        "{out}{days_with_logs} days with logs, {days_with_messages} of them with messages"
+    ))
 }
 
 /// Most days with logs one search or activity call goes through.
@@ -486,7 +502,8 @@ pub(crate) mod tests {
         let one_day = execute_search(
             &json!({"pattern": ".", "channel": "#c", "date": "2026-01-01"}),
             &state,
-        );
+        )
+        .unwrap();
         assert!(!one_day.contains('\0'), "NULs reached the model");
         assert!(one_day.contains("[+1525 chars]"), "{one_day}");
         assert!(one_day.contains("(2 matches)"), "{one_day}");
@@ -494,7 +511,8 @@ pub(crate) mod tests {
         let big_day = execute_search(
             &json!({"pattern": "line", "channel": "#c", "date": "2026-01-02", "c": 5000}),
             &state,
-        );
+        )
+        .unwrap();
         assert!(
             big_day.len() <= MAX_SEARCH_OUTPUT + 40,
             "{} bytes",
@@ -544,7 +562,7 @@ pub(crate) mod tests {
     fn activity_lists_days_with_messages_only() {
         let root = tempdir();
         let state = state_with_days(root.path());
-        let out = execute_activity(&json!({"channel": "#c"}), &state);
+        let out = execute_activity(&json!({"channel": "#c"}), &state).unwrap();
         assert_eq!(
             out,
             "2026-01-03: 400 messages\n2026-01-01: 2 messages\n3 days with logs, 2 of them with \
@@ -557,19 +575,20 @@ pub(crate) mod tests {
         let root = tempdir();
         let state = state_with_days(root.path());
 
-        let mixed = execute_read(&json!({"channel": "#c", "date": "2026-01-01"}), &state);
+        let mixed = execute_read(&json!({"channel": "#c", "date": "2026-01-01"}), &state).unwrap();
         assert_eq!(
             mixed,
             "--- #c 2026-01-01 ---\n    3: [00:00:03] <a> first message\n    5: [00:00:05] * a \
              waves\n[end of 2026-01-01, 5 lines]\n"
         );
 
-        let quiet = execute_read(&json!({"channel": "#c", "date": "2026-01-02"}), &state);
+        let quiet = execute_read(&json!({"channel": "#c", "date": "2026-01-02"}), &state).unwrap();
         assert!(quiet.contains("2 lines, none of them messages"), "{quiet}");
         let with_events = execute_read(
             &json!({"channel": "#c", "date": "2026-01-02", "events": true}),
             &state,
-        );
+        )
+        .unwrap();
         assert!(with_events.contains("*** Joins: a"), "{with_events}");
 
         let mut from = 1;
@@ -578,7 +597,8 @@ pub(crate) mod tests {
             let page = execute_read(
                 &json!({"channel": "#c", "date": "2026-01-03", "from_line": from}),
                 &state,
-            );
+            )
+            .unwrap();
             assert!(page.len() <= MAX_SEARCH_OUTPUT + 60, "{} bytes", page.len());
             seen += page
                 .matches("message number")
@@ -606,10 +626,35 @@ pub(crate) mod tests {
     fn search_without_matches_says_how_much_it_searched() {
         let root = tempdir();
         let state = state_with_days(root.path());
-        let out = execute_search(&json!({"pattern": "nothing", "channel": "#c"}), &state);
+        let out = execute_search(&json!({"pattern": "nothing", "channel": "#c"}), &state).unwrap();
         assert_eq!(
             out,
             "no messages matching \"nothing\" in #c (3 days with logs searched)"
         );
+    }
+
+    #[test]
+    fn refused_calls_are_errors_that_keep_their_cause() {
+        let root = tempdir();
+        let state = state_with_days(root.path());
+        let err = |input: Value| execute_search(&input, &state).unwrap_err();
+        assert!(matches!(
+            err(json!({"pattern": "x", "channel": "#nope"})),
+            ToolError::UnknownChannel(_)
+        ));
+        assert!(matches!(
+            err(json!({"pattern": "x"})),
+            ToolError::Missing("channel")
+        ));
+        let bad = err(json!({"pattern": "(", "channel": "#c"}));
+        assert!(matches!(bad, ToolError::BadRegex(_)));
+        assert!(
+            bad.report()
+                .contains("unclosed group"),
+            "{}",
+            bad.report()
+        );
+        assert!(execute_read(&json!({"channel": "#c"}), &state).is_err());
+        assert!(execute_activity(&json!({}), &state).is_err());
     }
 }

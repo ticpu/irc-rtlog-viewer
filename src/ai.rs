@@ -211,7 +211,7 @@ fn execute_copy(input: &Value, state: &AppState, output_buf: &mut String) -> Str
 
     let channel = match validate_channel(channel_path, &state.channels) {
         Ok(c) => c,
-        Err(e) => return e,
+        Err(e) => return e.to_string(),
     };
 
     let line_nums = match parse_line_spec(lines_spec) {
@@ -629,34 +629,32 @@ pub async fn run_ai_session(
                             _ => execute_activity(&input, &state),
                         })
                         .await
-                        .unwrap_or_else(|e| format!("error: {tool_name} failed: {e}"))
+                        .map_err(|e| format!("{tool_name} failed: {e}"))
+                        .and_then(|r| r.map_err(|e| e.report()))
                     }
-                    "copy" => execute_copy(tool_input, &state, &mut output_buf),
-                    "output" => execute_output(tool_input, &mut output_buf),
+                    "copy" => Ok(execute_copy(tool_input, &state, &mut output_buf)),
+                    "output" => Ok(execute_output(tool_input, &mut output_buf)),
                     "done" => {
                         should_stop = true;
-                        execute_done(tool_input, &state, &output_buf, &tx)
+                        Ok(execute_done(tool_input, &state, &output_buf, &tx))
                     }
-                    "display" => execute_display(tool_input, &tx),
+                    "display" => Ok(execute_display(tool_input, &tx)),
                     "abort" => {
                         should_stop = true;
-                        execute_abort(&tx)
+                        Ok(execute_abort(&tx))
                     }
-                    _ => format!("unknown tool: {tool_name}"),
+                    _ => Err(format!("unknown tool: {tool_name}")),
                 };
 
                 if !silent {
+                    let (Ok(text) | Err(text)) = &result;
                     let _ = tx.send(SseEvent::ToolResult {
                         name: tool_name.to_string(),
-                        output_preview: result.clone(),
+                        output_preview: text.clone(),
                     });
                 }
 
-                tool_results.push(json!({
-                    "type": "tool_result",
-                    "tool_use_id": tool_id,
-                    "content": result,
-                }));
+                tool_results.push(tool_result(tool_id, result));
             }
 
             messages.push(json!({
@@ -685,6 +683,23 @@ pub async fn run_ai_session(
     }
     let reason = format!("stopped after {max_tool_calls} API requests");
     finish_early(&reason, &query, &state, &output_buf, &tx);
+}
+
+/// The tool_result block for one call; a refused call is flagged is_error.
+fn tool_result(tool_use_id: &str, result: Result<String, String>) -> Value {
+    match result {
+        Ok(content) => json!({
+            "type": "tool_result",
+            "tool_use_id": tool_use_id,
+            "content": content,
+        }),
+        Err(content) => json!({
+            "type": "tool_result",
+            "tool_use_id": tool_use_id,
+            "content": content,
+            "is_error": true,
+        }),
+    }
 }
 
 /// Ends a session that stopped before calling done: saves what the output buffer
@@ -927,10 +942,24 @@ mod tests {
     }
 
     #[test]
+    fn tool_result_flags_refused_calls() {
+        let ok = tool_result("t1", Ok("found".into()));
+        assert_eq!(ok["content"], "found");
+        assert!(
+            ok.get("is_error")
+                .is_none(),
+            "{ok}"
+        );
+        let refused = tool_result("t2", Err("unknown channel: #x".into()));
+        assert_eq!(refused["is_error"], true);
+        assert_eq!(refused["tool_use_id"], "t2");
+    }
+
+    #[test]
     fn copy_numbers_lines_as_read_does() {
         let root = tempdir();
         let state = crate::tools::tests::state_with_days(root.path());
-        let read = execute_read(&json!({"channel": "#c", "date": "2026-01-01"}), &state);
+        let read = execute_read(&json!({"channel": "#c", "date": "2026-01-01"}), &state).unwrap();
         assert!(
             read.contains("    3: [00:00:03] <a> first message\n"),
             "{read}"
@@ -968,13 +997,15 @@ mod tests {
         let control = execute_search(
             &json!({"pattern": "SECRET", "channel": "#c", "date": "2026-01-01"}),
             &state,
-        );
+        )
+        .unwrap();
         assert!(control.contains("SECRET? no"), "{control}");
 
         let out = execute_search(
             &json!({"pattern": "SECRET", "channel": "#c", "date": date}),
             &state,
-        );
+        )
+        .unwrap();
         assert!(!out.contains("<a> SECRET\n"), "{out}");
 
         let mut buf = String::new();
