@@ -64,7 +64,7 @@ pub fn app_state(channels: ChannelNode, yaml: &str) -> AppState {
 
 /// The router as `peer` would reach it.
 pub fn app(state: Arc<AppState>, peer: &str) -> Router {
-    crate::server::router()
+    crate::server::router("")
         .with_state(state)
         .layer(MockConnectInfo(
             peer.parse::<SocketAddr>()

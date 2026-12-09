@@ -53,6 +53,8 @@ body {
 }
 
 #sidebar a:hover { color: var(--accent); }
+#sidebar .agent-hint { margin-top: 2em; font-size: 0.75em; color: var(--fg-dim); overflow-wrap: anywhere; }
+#sidebar .agent-hint code { color: var(--fg); }
 
 #sidebar .tree-label {
     color: var(--fg-dim);

@@ -1,5 +1,6 @@
 //! The read-only log tools over plain HTTP, for AI agents that bring their own
-//! model, and openapi.json describing them.
+//! model, and the documents that let an agent find them: openapi.json, llms.txt
+//! and the RFC 9727 api-catalog.
 //!
 //! Public and unauthenticated by design. Every route is a GET whose query
 //! parameters are the tool's input_schema properties, so an agent with only a
@@ -10,6 +11,10 @@
 //! unknown channel 404; "no matches" and "no log for that date" are 200
 //! answers. search and activity take a search slot and a per-address search
 //! token, the same budget as the search page; read takes a slot only.
+//!
+//! Catalog hrefs are relative to base_path. RFC 8615 places well-known URIs at
+//! the origin root, so with base_path set the reverse proxy has to forward
+//! /.well-known/api-catalog to {base_path}/.well-known/api-catalog.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -32,6 +37,120 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/api/channels", get(serve_channels))
         .route("/api/openapi.json", get(serve_openapi))
         .route("/api/{tool}", get(serve_tool))
+        .route("/llms.txt", get(serve_llms_txt))
+        .route("/.well-known/api-catalog", get(serve_api_catalog))
+}
+
+/// Top-level log directories whose channel URLs these routes can shadow.
+pub const RESERVED_ROOTS: [&str; 2] = ["api", ".well-known"];
+
+const RFC9727_PROFILE: &str = "https://www.rfc-editor.org/info/rfc9727";
+
+/// The Link header value pointing at the api-catalog.
+pub fn catalog_link(base_path: &str) -> String {
+    format!("<{base_path}/.well-known/api-catalog>; rel=\"api-catalog\"")
+}
+
+/// GET returns the Linkset; HEAD, which axum answers from the same handler,
+/// carries the Link header RFC 9727 asks of it.
+async fn serve_api_catalog(State(state): State<Arc<AppState>>) -> Response {
+    let base = &state
+        .config
+        .base_path;
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                format!("application/linkset+json; profile=\"{RFC9727_PROFILE}\""),
+            ),
+            (header::LINK, catalog_link(base)),
+        ],
+        api_catalog(base).to_string(),
+    )
+        .into_response()
+}
+
+fn api_catalog(base_path: &str) -> Value {
+    json!({ "linkset": [{
+        "anchor": format!("{base_path}/api/"),
+        "service-desc": [{
+            "href": format!("{base_path}/api/openapi.json"),
+            "type": "application/json",
+        }],
+        "service-doc": [{
+            "href": format!("{base_path}/llms.txt"),
+            "type": "text/markdown",
+        }],
+    }]})
+}
+
+async fn serve_llms_txt(State(state): State<Arc<AppState>>) -> Response {
+    (
+        [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
+        llms_txt(
+            &state
+                .config
+                .title,
+            &state
+                .config
+                .base_path,
+        ),
+    )
+        .into_response()
+}
+
+/// The llmstxt.org overview: what the site holds and how to call each tool.
+fn llms_txt(title: &str, base_path: &str) -> String {
+    let mut out = format!(
+        "# {title}\n\n\
+         > Public IRC logs with read-only, plain-text search over HTTP. Every operation is a \
+         GET with query parameters and answers in plain text; no key is needed.\n\n\
+         Channel paths contain `#` and often `/`: URL-encode them in query values, \
+         `OFTC/#example` becomes `OFTC%2F%23example`.\n\n\
+         ## Endpoints\n\n\
+         - [Channels]({base_path}/api/channels): every channel with logs, its first and last \
+         day; start here for the channel parameter\n\
+         - [OpenAPI description]({base_path}/api/openapi.json): the operations below, for tool \
+         importers\n"
+    );
+    for tool in Tool::ALL {
+        let definition = tool.definition();
+        let schema = &definition["input_schema"];
+        let required = schema["required"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let name = tool.name();
+        out.push_str(&format!(
+            "\n## {name}\n\n`GET {base_path}/api/{name}?…`\n\n{}\n\n",
+            definition["description"]
+                .as_str()
+                .unwrap_or("")
+        ));
+        let mut params: Vec<_> = schema["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(param, property)| {
+                let is_required = required
+                    .iter()
+                    .any(|r| r == param.as_str());
+                (is_required, param, property)
+            })
+            .collect();
+        params.sort_by_key(|(is_required, _, _)| !is_required);
+        for (is_required, param, property) in params {
+            let kind = property["type"]
+                .as_str()
+                .unwrap_or("string");
+            let need = if is_required { ", required" } else { "" };
+            let description = property["description"]
+                .as_str()
+                .unwrap_or("");
+            out.push_str(&format!("- `{param}` ({kind}{need}): {description}\n"));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,6 +559,99 @@ mod tests {
         assert!(!body.contains("SECRET"), "{body}");
         let (_, _, control) = get(&app, "/api/read?channel=%23c&date=2026-01-01", &[]).await;
         assert!(control.contains("public"), "{control}");
+    }
+
+    #[tokio::test]
+    async fn the_catalog_links_resolve_through_the_router() {
+        let (_root, _state, app) = test_app("logs_dirs: []");
+        let (status, headers, body) = get(&app, "/.well-known/api-catalog", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            format!("application/linkset+json; profile=\"{RFC9727_PROFILE}\"").as_str()
+        );
+        assert_eq!(headers[header::LINK], catalog_link("").as_str());
+        let catalog: Value = serde_json::from_str(&body).unwrap();
+        let api = &catalog["linkset"][0];
+        for rel in ["service-desc", "service-doc"] {
+            let href = api[rel][0]["href"]
+                .as_str()
+                .unwrap();
+            let (status, headers, _) = get(&app, href, &[]).await;
+            assert_eq!(status, StatusCode::OK, "{rel} {href}");
+            let media_type = headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            assert_eq!(media_type, api[rel][0]["type"], "{rel}");
+        }
+
+        let head = axum::http::Request::head("/.well-known/api-catalog")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(app.clone(), head)
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()[header::LINK], catalog_link("").as_str());
+
+        assert_eq!(
+            api_catalog("/irc")["linkset"][0]["service-doc"][0]["href"],
+            "/irc/llms.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn html_pages_point_agents_at_the_api() {
+        let (_root, state, _) = test_app("logs_dirs: []\nbase_path: /irc\n");
+        let app = Router::new()
+            .nest("/irc", super::super::router("/irc"))
+            .with_state(state)
+            .layer(axum::extract::connect_info::MockConnectInfo(
+                PEER.parse::<SocketAddr>()
+                    .unwrap(),
+            ));
+        let (status, headers, body) = get(&app, "/irc", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::LINK], catalog_link("/irc").as_str());
+        assert!(
+            body.contains(r#"<link rel="api-catalog" href="/irc/.well-known/api-catalog">"#),
+            "{body}"
+        );
+        assert!(body.contains(r#"<a href="/irc/llms.txt">"#), "{body}");
+        let (_, headers, _) = get(&app, "/irc/api/channels", &[]).await;
+        assert!(!headers.contains_key(header::LINK));
+    }
+
+    #[test]
+    fn llms_txt_documents_every_parameter_of_every_tool() {
+        let text = llms_txt("Logs", "/irc");
+        assert!(text.contains("](/irc/api/channels)"), "{text}");
+        for tool in Tool::ALL {
+            assert!(
+                text.contains(&format!("`GET /irc/api/{}?…`", tool.name())),
+                "{tool:?}"
+            );
+            let definition = tool.definition();
+            let section = text
+                .split(&format!("\n## {}\n", tool.name()))
+                .nth(1)
+                .unwrap()
+                .split("\n## ")
+                .next()
+                .unwrap();
+            for param in definition["input_schema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+            {
+                assert!(
+                    section.contains(&format!("- `{param}` (")),
+                    "{tool:?} {param}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

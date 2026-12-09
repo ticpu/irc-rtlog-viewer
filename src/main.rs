@@ -516,6 +516,17 @@ async fn run() {
     for dir in &logs_dirs {
         discover_channels(dir, &[], &mut root);
     }
+    for name in server::RESERVED_ROOTS {
+        if root
+            .children
+            .contains_key(name)
+        {
+            eprintln!(
+                "logs directory {name}/ has the name of the HTTP API's /{name}/ routes, which \
+                 shadow some of its channel URLs"
+            );
+        }
+    }
 
     if let Some(znc_conf) = &cli.znc {
         let client_cert = config
@@ -657,14 +668,18 @@ async fn run() {
         .base_path
         .is_empty()
     {
-        server::router().with_state(Arc::clone(&state))
+        server::router("").with_state(Arc::clone(&state))
     } else {
         Router::new()
             .nest(
                 &state
                     .config
                     .base_path,
-                server::router(),
+                server::router(
+                    &state
+                        .config
+                        .base_path,
+                ),
             )
             .with_state(Arc::clone(&state))
     };

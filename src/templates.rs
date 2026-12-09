@@ -320,6 +320,20 @@ fn icon_links(base_path: &str) -> Markup {
     }
 }
 
+/// Visible text, since a fetch tool hands an agent the body and not the head
+/// or the headers.
+fn agent_hint(base_path: &str) -> Markup {
+    html! {
+        p.agent-hint {
+            "AI agents and scripts: plain-text search at "
+            code { (base_path) "/api/search?channel=NETWORK%2F%23channel&pattern=regex" }
+            ", documented in "
+            a href=(format!("{base_path}/llms.txt")) { (base_path) "/llms.txt" }
+            "."
+        }
+    }
+}
+
 pub fn page(title: &str, tree: &ChannelNode, base_path: &str, content: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -330,6 +344,7 @@ pub fn page(title: &str, tree: &ChannelNode, base_path: &str, content: Markup) -
                 title { (title) }
                 (icon_links(base_path))
                 link rel="stylesheet" href=(format!("{base_path}{}", *CSS_URL));
+                link rel="api-catalog" href=(format!("{base_path}/.well-known/api-catalog"));
                 script src=(format!("{base_path}{}", *JS_URL)) defer {}
             }
             body {
@@ -337,6 +352,7 @@ pub fn page(title: &str, tree: &ChannelNode, base_path: &str, content: Markup) -
                 nav id="sidebar" {
                     h2 { (title) }
                     (render_channel_tree(tree, "", base_path))
+                    (agent_hint(base_path))
                 }
                 main {
                     (content)

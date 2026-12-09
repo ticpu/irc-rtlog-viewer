@@ -23,6 +23,8 @@ mod ask;
 mod embed;
 mod live;
 
+pub use api::RESERVED_ROOTS;
+
 use crate::live::LiveChannel;
 use crate::logfiles::{
     channel_dates, latest_date, looks_like_date, read_log_file, resolve_log_path, today_date,
@@ -85,7 +87,16 @@ pub(super) fn cache_control(value: &str) -> (header::HeaderName, &str) {
     (header::CACHE_CONTROL, value)
 }
 
-pub fn router() -> Router<Arc<AppState>> {
+/// The app's routes; `base_path` is where they are served from, for the
+/// api-catalog Link header every HTML page carries.
+pub fn router(base_path: &str) -> Router<Arc<AppState>> {
+    let catalog_link = HeaderValue::try_from(api::catalog_link(base_path))
+        .inspect_err(|e| {
+            eprintln!(
+                "base_path {base_path:?} cannot go in a Link header, pages go without it: {e}"
+            )
+        })
+        .ok();
     Router::new()
         .route("/", get(index))
         .route("/static/style.css", get(serve_css))
@@ -100,6 +111,28 @@ pub fn router() -> Router<Arc<AppState>> {
         .merge(api::routes())
         .fallback(get(wildcard).post(wildcard_post))
         .layer(map_response(security_headers))
+        .layer(map_response(move |resp| {
+            link_html_to_catalog(resp, catalog_link.clone())
+        }))
+}
+
+async fn link_html_to_catalog(mut resp: Response, link: Option<HeaderValue>) -> Response {
+    let Some(link) = link else {
+        return resp;
+    };
+    let is_html = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| {
+            v.to_str()
+                .ok()
+        })
+        .is_some_and(|v| v.starts_with("text/html"));
+    if is_html {
+        resp.headers_mut()
+            .append(header::LINK, link);
+    }
+    resp
 }
 
 async fn index(State(state): State<Arc<AppState>>) -> Response {
