@@ -32,6 +32,7 @@ mod tail;
 mod templates;
 #[cfg(test)]
 mod test_support;
+mod tools;
 mod znc;
 mod znc_conf;
 
