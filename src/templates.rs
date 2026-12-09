@@ -325,11 +325,9 @@ fn icon_links(base_path: &str) -> Markup {
 fn agent_hint(base_path: &str) -> Markup {
     html! {
         p.agent-hint {
-            "AI agents and scripts: plain-text search at "
-            code { (base_path) "/api/search?channel=NETWORK%2F%23channel&pattern=regex" }
-            ", documented in "
-            a href=(format!("{base_path}/llms.txt")) { (base_path) "/llms.txt" }
-            "."
+            a href=(format!("{base_path}/llms.txt")) { "llms.txt" }
+            " · "
+            a href=(format!("{base_path}/.well-known/api-catalog")) { "API catalog" }
         }
     }
 }
